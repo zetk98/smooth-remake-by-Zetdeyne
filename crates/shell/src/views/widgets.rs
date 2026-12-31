@@ -38,11 +38,13 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             (n.min(most) as f32 * 236.0 + 20.0, (n.div_ceil(most) as f32 * 176.0 + 20.0 + keys).min(max))
         }
         What::Widget(i) => match i {
+            Island::System => (420.0, (PAD * 2.0 + 34.0 + 188.0 + st.stats.disks.len().max(1) as f32 * 36.0 + 34.0 + 5.0 * 38.0 + 44.0).min(max)),
             Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
             Island::Gpu => (340.0, (PAD * 2.0 + 30.0 + 92.0 + CARD + st.stats.gpus.len().saturating_sub(1) as f32 * LINE + 34.0 + TOP as f32 * 38.0).min(max)),
             Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
             Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
             Island::Ai => (404.0, (PAD * 2.0 + 34.0 + if plans(st).next().is_none() { 210.0 } else { plans_height(st) }).min(max)),
+            Island::Devices => (340.0, (PAD * 2.0 + 34.0 + st.net.devices.iter().filter(|d| d.connected).count().max(1) as f32 * 56.0 + 44.0).min(max)),
             Island::Github => (400.0, 260.0),
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
@@ -90,6 +92,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         _ => return,
     };
     match i {
+        Island::System => system_panel(ui, a),
         Island::Memory => {
             let s = &st.stats;
             meter_title(ui, &mut a, tr("Memory"), &format!("{} / {}", bytes(s.mem_used), bytes(s.mem_total)));
@@ -159,6 +162,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             ui.button(a.cut_top(34.0), None, tr("Free up space"), Kind::Normal, Act::Url("ms-settings:storagesense".into()));
         }
         Island::Ai => limits(ui, a),
+        Island::Devices => wireless_batteries(ui, a),
         Island::Github => github(ui, a),
         Island::ScreenTime => screen(ui, a),
         Island::Wallpaper => {
@@ -198,6 +202,162 @@ fn more_apps(ui: &mut Ui) {
                 let col = if st.alert(t) { c.warn } else { c.accent };
                 ui.p.fill(rect(r.cx() - 3.0, r.y + 51.0, 6.0, 3.0), 1.5, col);
             }
+        }
+    }
+}
+
+/// Unified System panel: CPU, GPU, RAM, SSD, temperatures, and top processes.
+fn system_panel(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let s = &st.stats;
+    let up = if s.uptime > 0 { tr("Up for {}").replace("{}", &span(s.uptime)) } else { String::new() };
+    meter_title(ui, &mut a, tr("System"), &up);
+
+    // Row 1: CPU & GPU
+    let row1 = a.cut_top(88.0).columns(2, 10.0);
+    a.cut_top(10.0);
+    {
+        let r = row1[0];
+        ui.card(r);
+        let mut q = r.inset(12.0, 10.0);
+        let mut h = q.cut_top(18.0);
+        if let Some(t) = s.cpu_celsius {
+            let col = if t >= 82.0 { c.bad } else if t >= 70.0 { c.warn } else { c.text };
+            ui.right(&temperature(st, t), h.cut_right(54.0), 12.0, 600, col);
+        }
+        ui.text(tr("Processor"), h, 12.0, 600, c.dim);
+        q.cut_top(4.0);
+        ui.text(&percent(s.cpu), q.cut_left(58.0), 20.0, 600, c.text);
+        curve(ui, q, &st.cpu, 60, 1.8);
+    }
+    {
+        let r = row1[1];
+        ui.card(r);
+        let mut q = r.inset(12.0, 10.0);
+        let mut h = q.cut_top(18.0);
+        if let Some(g) = s.gpus.first() {
+            if let Some(t) = g.celsius {
+                let col = if t >= 82.0 { c.bad } else if t >= 70.0 { c.warn } else { c.text };
+                ui.right(&temperature(st, t), h.cut_right(54.0), 12.0, 600, col);
+            }
+            ui.text(tr("Graphics card"), h, 12.0, 600, c.dim);
+            q.cut_top(4.0);
+            let mut top_line = q.cut_top(24.0);
+            ui.text(&percent(g.load), top_line.cut_left(56.0), 20.0, 600, c.text);
+            ui.right(&format!("{} / {}", bytes(g.used), bytes(g.total)), top_line, 11.0, 400, c.dim);
+            q.cut_top(4.0);
+            curve(ui, q, st.gpu.of(g.id), 60, 1.8);
+        } else {
+            ui.text(tr("Graphics card"), h, 12.0, 600, c.dim);
+            ui.text(tr("No graphics card found"), q.inset(0.0, 12.0), 12.0, 400, c.faint);
+        }
+    }
+
+    // Row 2: RAM & SSD summary
+    let row2 = a.cut_top(80.0).columns(2, 10.0);
+    a.cut_top(10.0);
+    {
+        let r = row2[0];
+        ui.card(r);
+        let mut q = r.inset(12.0, 10.0);
+        let mem_v = part(s.mem_used, s.mem_total);
+        ui.text(tr("Memory"), q.cut_top(18.0), 12.0, 600, c.dim);
+        q.cut_top(4.0);
+        let ring = q.cut_left(38.0);
+        ui.p.ring(ring.cx(), ring.cy(), 15.0, 4.0, mem_v, load_color(&c, mem_v), c.track);
+        q.cut_left(8.0);
+        ui.text(&percent(mem_v), q.cut_top(20.0), 17.0, 600, c.text);
+        ui.text(&format!("{} / {}", bytes(s.mem_used), bytes(s.mem_total)), q, 11.0, 400, c.dim);
+    }
+    {
+        let r = row2[1];
+        ui.card(r);
+        let mut q = r.inset(12.0, 10.0);
+        let mut h = q.cut_top(18.0);
+        if let Some(t) = s.disks.iter().filter_map(|d| d.celsius).reduce(f32::max) {
+            let col = if t >= 65.0 { c.bad } else if t >= 55.0 { c.warn } else { c.text };
+            ui.right(&temperature(st, t), h.cut_right(54.0), 12.0, 600, col);
+        }
+        ui.text(tr("Disks"), h, 12.0, 600, c.dim);
+        q.cut_top(4.0);
+        let total_free: u64 = s.disks.iter().map(|d| d.free).sum();
+        let total_cap: u64 = s.disks.iter().map(|d| d.total).sum();
+        let max_busy = s.disks.iter().map(|d| d.busy).fold(0.0f32, f32::max);
+        let used_v = if total_cap > 0 { 1.0 - part(total_free, total_cap) } else { 0.0 };
+        let mut line = q.cut_top(20.0);
+        ui.right(&tr("{} active").replace("{}", &percent(max_busy)), line.cut_right(76.0), 11.5, 400, c.dim);
+        ui.text(&tr("{} free").replace("{}", &bytes(total_free)), line, 14.0, 600, c.text);
+        level(ui, rect(q.x, q.bottom() - 8.0, q.w, 6.0), used_v);
+    }
+
+    // Per-drive compact bars
+    for d in &s.disks {
+        let r = a.cut_top(34.0);
+        let mut q = r.inset(4.0, 4.0);
+        let name = d.name();
+        let mut t = q.cut_top(16.0);
+        let temp_str = d.celsius.map(|v| format!(" · {}", temperature(st, v))).unwrap_or_default();
+        ui.right(&format!("{}{}", tr("{} free").replace("{}", &bytes(d.free)), temp_str), t.cut_right(160.0), 11.5, 400, c.dim);
+        ui.text(&name, t, 12.0, 600, c.text);
+        level(ui, rect(q.x, q.bottom() - 5.0, q.w, 4.0), 1.0 - part(d.free, d.total));
+        ui.spot(r, &name, 10.0, Act::Url(format!("{}:\\", d.letter)));
+    }
+    a.cut_top(6.0);
+
+    // Segmented tabs + top processes + storage sense button
+    let foot = a.cut_bottom(34.0);
+    a.cut_bottom(6.0);
+    ui.button(foot, None, tr("Free up space"), Kind::Normal, Act::Url("ms-settings:storagesense".into()));
+
+    let tabs = a.cut_top(28.0).columns(3, 6.0);
+    a.cut_top(4.0);
+    for (r, (label, by)) in tabs.into_iter().zip([("CPU", By::Cpu), ("RAM", By::Memory), ("GPU", By::Gpu)]) {
+        let active = st.system_tab == by;
+        ui.plate(r, 8.0, if active { c.accent.alpha(0.22) } else { c.card });
+        ui.center(label, r, 12.0, if active { 600 } else { 400 }, if active { c.accent } else { c.dim });
+        ui.spot(r, label, 8.0, Act::SystemTab(by)).role = Role::Radio(active);
+    }
+    top(ui, a, st.system_tab);
+}
+
+/// Wireless / Bluetooth device batteries panel.
+fn wireless_batteries(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let connected: Vec<_> = st.net.devices.iter().filter(|d| d.connected).collect();
+    ui.icon_button(rect(a.right() - 26.0, a.y - 3.0, 30.0, 30.0), g::SETTINGS, "Bluetooth", Act::Open(What::Quick(Quick::Bluetooth)));
+    let mut t = rect(a.x, a.y, a.w - 34.0, a.h);
+    let count_str = if connected.is_empty() { String::new() } else { connected.len().to_string() };
+    title(ui, &mut t, tr("Bluetooth devices"), &count_str);
+    a = rect(a.x, t.y, a.w, t.h);
+    a.cut_top(4.0);
+    let foot = a.cut_bottom(34.0);
+    a.cut_bottom(8.0);
+    ui.button(foot, None, "Bluetooth", Kind::Normal, Act::Open(What::Quick(Quick::Bluetooth)));
+    if connected.is_empty() {
+        ui.empty(a, g::BLUETOOTH, tr("No devices connected"), tr("Pair or connect a wireless device in Bluetooth"));
+        return;
+    }
+    for d in connected {
+        if a.h < 52.0 {
+            break;
+        }
+        let r = a.cut_top(52.0).inset(0.0, 3.0);
+        ui.card(r);
+        let mut q = r.inset(12.0, 8.0);
+        let icon = q.cut_left(26.0);
+        let pct = d.battery;
+        let col = pct.map_or(c.dim, |p| device_color(p, &c));
+        ui.p.icon(device_glyph(d.kind), icon, 16.0, col);
+        q.cut_left(8.0);
+        let mut top_row = q.cut_top(18.0);
+        let label = pct.map_or_else(|| tr("Connected").to_string(), smooth_core::i18n::percent);
+        ui.right(&label, top_row.cut_right(64.0), 12.5, 600, if pct.is_some_and(|p| p <= 20) { col } else { c.text });
+        ui.text(&d.name, top_row, 13.0, 600, c.text);
+        if let Some(p) = pct {
+            let bar = rect(q.x, q.bottom() - 6.0, q.w, 5.0);
+            ui.p.fill(bar, 2.5, c.track);
+            let fill_col = if p <= 10 { c.bad } else if p <= 20 { c.warn } else { c.good };
+            ui.p.fill(rect(bar.x, bar.y, (bar.w * (p as f32 / 100.0)).max(bar.h), bar.h), 2.5, fill_col);
         }
     }
 }
@@ -452,16 +612,34 @@ fn service(ui: &mut Ui, r: Rect, maker: &str) -> (Rect, Rect) {
     let mut q = r.inset(15.0, 13.0);
     let mut h = q.cut_top(HEAD).inset(0.0, 1.0);
     h.h = 22.0;
-    // The program of that service lends its icon, if it is here.
-    let app = st.apps.iter().find(|a| a.name.eq_ignore_ascii_case(maker)).or_else(|| st.apps.iter().find(|a| a.name.starts_with(maker)));
     let icon = h.cut_left(22.0);
-    match app {
-        Some(a) => ui.picture(&IconRef::App(a.id.clone()), icon),
-        None if super::marks::known(maker).is_some() => super::marks::draw(ui.p, maker, icon.center(18.0, 18.0), ui.c.text),
-        None => letter(ui.p, &ui.c, maker, icon),
+    if super::marks::known(maker).is_some() {
+        let col = super::marks::brand_color(maker, st.pal.dark).unwrap_or(ui.c.text);
+        ui.p.fill(icon, 11.0, col.alpha(0.16));
+        super::marks::draw(ui.p, maker, icon.center(14.0, 14.0), col);
+    } else if let Some(a) = st.apps.iter().find(|a| a.name.eq_ignore_ascii_case(maker)).or_else(|| st.apps.iter().find(|a| a.name.starts_with(maker))) {
+        ui.picture(&IconRef::App(a.id.clone()), icon);
+    } else {
+        letter(ui.p, &ui.c, maker, icon);
     }
     h.cut_left(9.0);
     (h, q)
+}
+fn format_raw_num(v: f64) -> String {
+    if v >= 1_000_000.0 {
+        format!("{:.1}M", v / 1_000_000.0)
+    } else if v >= 10_000.0 {
+        format!("{:.1}k", v / 1_000.0)
+    } else if (v - v.round()).abs() < 0.05 {
+        format!("{:.0}", v)
+    } else {
+        format!("{v:.1}")
+    }
+}
+fn format_raw_quota(w: &Window) -> Option<String> {
+    let (used, limit) = (w.used_raw?, w.limit_raw?);
+    let suffix = if w.unit.is_empty() { String::new() } else { format!(" {}", w.unit) };
+    Some(format!("{} / {}{}", format_raw_num(used), format_raw_num(limit), suffix))
 }
 fn old(p: &Plan, now: i64) -> Option<String> {
     (now - p.seen > 1800).then(|| tr("Last seen {} ago").replace("{}", &span(now - p.seen)))
@@ -504,8 +682,10 @@ fn group(ui: &mut Ui, r: Rect, group: &[&Plan]) {
                 let name = window_name(&w);
                 let long = ui.p.measure(&name, 12.5, 400) + 6.0;
                 ui.text(&name, t.cut_left(long), 12.5, 400, c.dim);
-                // Of a limit on spending the sum says more than the time.
-                let more = w.money(st.cfg.ai.shown(v)).map(|m| m.text()).or_else(|| (w.resets_at > now).then(|| span(w.resets_at - now)));
+                // Of a limit on spending or raw quota, show that; otherwise time until reset.
+                let more = format_raw_quota(&w)
+                    .or_else(|| w.money(st.cfg.ai.shown(v)).map(|m| m.text()))
+                    .or_else(|| (w.resets_at > now).then(|| span(w.resets_at - now)));
                 ui.text(&more.unwrap_or_default(), t, 12.0, 400, c.faint);
                 limit_bar(ui, rect(r.x, r.y + 22.0, r.w, 5.0), &w);
             }
@@ -558,7 +738,9 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
         let name = window_name(&w);
         let long = ui.p.measure(&name, 13.0, 400) + 8.0;
         ui.text(&name, t.cut_left(long), 13.0, 400, c.dim);
-        if let Some(m) = w.money(shown) {
+        if let Some(q_text) = format_raw_quota(&w) {
+            ui.text(&q_text, t, 12.0, 400, c.faint);
+        } else if let Some(m) = w.money(shown) {
             ui.text(&words(&st.cfg.ai).replace("{}", &m.text()), t, 12.0, 400, c.faint);
         }
         limit_bar(ui, rect(l.x, l.y + 5.0, l.w, 7.0), &w);

@@ -932,8 +932,9 @@ impl App {
                     Some(What::Widget(i)) => Some(*i),
                     _ => None,
                 };
-                let (disk, gpu) = (self.shows(|i| i == Island::Disk), self.shows(|i| i == Island::Gpu));
-                let (disks, card) = (widget == Some(Island::Disk), widget == Some(Island::Gpu));
+                let sys = self.shows(|i| i == Island::System) || widget == Some(Island::System);
+                let (disk, gpu) = (self.shows(|i| i == Island::Disk) || sys, self.shows(|i| i == Island::Gpu) || sys);
+                let (disks, card) = (widget == Some(Island::Disk) || sys, widget == Some(Island::Gpu) || sys);
                 let ask = stats::Ask {
                     disks: disks || disk,
                     disk_activity: disks || disk && self.st.cfg.bar.disk == DiskShows::Activity,
@@ -942,6 +943,7 @@ impl App {
                     card: self.st.cfg.bar.card.clone(),
                     celsius: card || gpu && self.st.cfg.bar.gpu == GpuShows::Temperature,
                     top: match widget {
+                        Some(Island::System) => Some(self.st.system_tab),
                         Some(Island::Memory) => Some(stats::By::Memory),
                         Some(Island::Cpu) => Some(stats::By::Cpu),
                         Some(Island::Gpu) => Some(stats::By::Gpu),
@@ -2166,8 +2168,9 @@ impl App {
         let key = std::mem::take(&mut self.wish);
         let Some(t) = self.st.music().filter(|t| song_key(t) == key) else { return };
         let url = lyrics::address(&t.title, &t.artist, t.duration);
-        if self.songs.len() > 200 {
+        if self.songs.len() > 64 {
             self.songs.clear();
+            self.songs.shrink_to_fit();
         }
         self.songs.insert(key.clone(), if url.is_some() { None } else { Some(vec![]) });
         if let Some(url) = url {
@@ -2862,8 +2865,13 @@ impl App {
         match p.what {
             What::Switcher => self.clear_switch(),
             What::Start => self.theirs.closed(),
+            What::Widget(i) if i.meter() => {
+                self.st.top.clear();
+                self.st.top.shrink_to_fit();
+            }
             _ => {}
         }
+        self.st.trim_caches();
         self.commit_field();
         self.set_field(None);
         self.st.start_folder = None;

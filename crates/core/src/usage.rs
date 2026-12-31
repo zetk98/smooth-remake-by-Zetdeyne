@@ -17,6 +17,12 @@ pub struct Window {
     pub label: String,
     /// Per cent.
     pub used: f32,
+    /// Raw used amount when a numeric limit/quota is supplied.
+    pub used_raw: Option<f64>,
+    /// Raw total limit/quota when supplied.
+    pub limit_raw: Option<f64>,
+    /// Optional unit for the raw quota (e.g. "reqs", "tokens", "credits", "USD").
+    pub unit: String,
     /// Unix seconds; 0 when nobody said.
     pub resets_at: i64,
     pub length: i64,
@@ -199,9 +205,9 @@ pub fn claude(json: &str, seen: i64) -> Option<Plan> {
     let limits = v.get("rate_limits")?;
     let win = |k: &str, length: i64| {
         let w = limits.get(k)?;
-        Some(Window { label: String::new(), used: percentage(w, &["used_percentage"])?, resets_at: secs(num(w, &["resets_at"])?), length, worth: None })
+        Some(Window { label: String::new(), used: percentage(w, &["used_percentage"])?, resets_at: secs(num(w, &["resets_at"])?), length, ..Default::default() })
     };
-    let windows: Vec<_> = [win("five_hour", 5 * 3600), win("seven_day", 7 * DAY)].into_iter().flatten().collect();
+        let windows: Vec<_> = [win("five_hour", 5 * 3600), win("seven_day", 7 * DAY)].into_iter().flatten().collect();
     (!windows.is_empty()).then(|| Plan { id: "claude".into(), name: "Claude".into(), maker: "Claude".into(), windows, seen, ..Default::default() })
 }
 
@@ -271,7 +277,7 @@ pub fn claude_app(json: &str, now: i64) -> Option<Plan> {
     let (seen, last) = v.get("samples")?.as_array()?.iter().filter_map(|s| Some((secs(num(s, &["t"])? / 1000.0), s.get("u")?))).max_by_key(|s| s.0)?;
     let win = |k: &str, length: i64| {
         let used = num(last, &[k])?.clamp(0.0, 100.0) as f32;
-        Some(Window { label: String::new(), used: if now - seen >= length { 0.0 } else { used }, resets_at: 0, length, worth: None })
+        Some(Window { label: String::new(), used: if now - seen >= length { 0.0 } else { used }, resets_at: 0, length, ..Default::default() })
     };
     let windows: Vec<_> = [win("fh", 5 * 3600), win("sd", 7 * DAY)].into_iter().flatten().collect();
     (!windows.is_empty()).then(|| Plan { id: "claude".into(), name: "Claude".into(), maker: "Claude".into(), windows, seen, ..Default::default() })
@@ -296,7 +302,7 @@ pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
             let Some(w) = limits.get(k).filter(|w| w.is_object()) else { continue };
             let long = num(w, &["window_minutes"]).map(|m| length(Some(m))).unwrap_or(if k == "primary" { 5 * 3600 } else { 7 * DAY });
             let resets_at = num(w, &["resets_at", "resetsAt", "reset_at"]).map(secs).or_else(|| num(w, &["resets_in_seconds"]).map(|t| seen + secs(t))).unwrap_or(0);
-            windows.push(Window { label: String::new(), used: percentage(w, &["used_percent", "usedPercent"])?, resets_at, length: long, worth: None });
+            windows.push(Window { label: String::new(), used: percentage(w, &["used_percent", "usedPercent"])?, resets_at, length: long, ..Default::default() });
         }
         (!windows.is_empty()).then(|| Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), windows, seen, ..Default::default() })
     })
@@ -321,7 +327,7 @@ pub fn t3(json: &str) -> Option<Plan> {
                 used: percentage(w, &["usedPercent"])?,
                 resets_at: w.get("resetsAt").and_then(moment).unwrap_or(0),
                 length: length(num(w, &["windowDurationMins"])),
-                worth: None,
+                ..Default::default()
             })
         })
         .collect();
@@ -368,14 +374,45 @@ pub fn own(json: &str, from: &str, seen: i64) -> Vec<Plan> {
     };
     let plan = |v: &Value| {
         let text = |k: &str| v.get(k).and_then(Value::as_str).filter(|t| !t.is_empty()).map(String::from);
-        let name = text("name")?;
+        let name = text("name").or_else(|| text("account")).or_else(|| text("label"))?;
+        let maker = ["maker", "provider", "service", "brand"].into_iter().find_map(&text).unwrap_or_else(|| name.clone());
         let one = |w: &Value| {
-            let of = num(w, &["of"]).filter(|o| *o > 0.0);
+            let of = num(w, &["of", "limit", "total", "quota", "max"]).filter(|o| *o > 0.0);
+            let unit = ["unit", "currency"]
+                .into_iter()
+                .find_map(|k| w.get(k).and_then(Value::as_str))
+                .unwrap_or_default()
+                .to_string();
+            let (used_pct, used_raw) = if let Some(u) = num(w, &["used", "used_percent", "usedPercent"]) {
+                let pct = (u / of.unwrap_or(100.0) * 100.0).clamp(0.0, 100.0) as f32;
+                (pct, of.map(|_| u))
+            } else if let Some(rem) = num(w, &["remaining", "left"]) {
+                if let Some(o) = of {
+                    let u = (o - rem).max(0.0);
+                    ((u / o * 100.0).clamp(0.0, 100.0) as f32, Some(u))
+                } else {
+                    ((100.0 - rem).clamp(0.0, 100.0) as f32, None)
+                }
+            } else if let Some(rem) = num(w, &["remaining_percent", "remainingPercent"]) {
+                ((100.0 - rem).clamp(0.0, 100.0) as f32, of.map(|o| o * (100.0 - rem).clamp(0.0, 100.0) / 100.0))
+            } else if let Some(frac) = num(w, &["remaining_fraction", "remainingFraction"]) {
+                let pct = ((1.0 - frac) * 100.0).clamp(0.0, 100.0);
+                (pct as f32, of.map(|o| o * pct / 100.0))
+            } else {
+                return None;
+            };
+            let resets_at = ["resets_at", "reset_at", "resetsAt", "reset_time"]
+                .into_iter()
+                .find_map(|k| w.get(k).and_then(moment))
+                .unwrap_or(0);
             Some(Window {
                 label: w.get("label").and_then(Value::as_str).unwrap_or_default().into(),
-                used: (num(w, &["used"])? / of.unwrap_or(100.0) * 100.0).clamp(0.0, 100.0) as f32,
-                resets_at: w.get("resets_at").and_then(moment).unwrap_or(0),
-                length: length(num(w, &["minutes"])),
+                used: used_pct,
+                used_raw,
+                limit_raw: of,
+                unit,
+                resets_at,
+                length: length(num(w, &["minutes", "window_minutes", "windowDurationMins"])),
                 worth: of.and_then(|o| Money::new(o, w.get("currency")?.as_str()?)),
             })
         };
@@ -383,7 +420,7 @@ pub fn own(json: &str, from: &str, seen: i64) -> Vec<Plan> {
         let balance = Money::read(v, "balance");
         let seen = v.get("seen").and_then(moment).unwrap_or(seen);
         let any = !windows.is_empty() || balance.is_some();
-        any.then(|| Plan { id: format!("{from}#{name}"), maker: text("maker").unwrap_or_else(|| name.clone()), name, windows, balance, seen, spare: 0 })
+        any.then(|| Plan { id: format!("{from}#{name}"), maker, name, windows, balance, seen, spare: 0 })
     };
     list.iter().filter_map(plan).collect()
 }
@@ -655,5 +692,40 @@ mod tests {
     #[test]
     fn says_it_once() {
         assert_eq!([turn(89.0, 91.0), turn(91.0, 95.0), turn(95.0, 89.0), turn(95.0, 0.0), turn(0.0, 10.0)], [Some(Turn::NearlyOut), None, None, Some(Turn::Fresh), None]);
+    }
+    #[test]
+    fn reads_quota_aliases_remaining_and_raw_units() {
+        let json = r#"{
+            "accounts": [
+                {
+                    "name": "Antigravity Pro",
+                    "provider": "Antigravity",
+                    "windows": [
+                        { "label": "Gemini", "used": 142, "limit": 200, "unit": "reqs", "reset_at": "2027-01-01T00:00:00Z", "minutes": 300 },
+                        { "label": "Claude", "remaining": 25, "quota": 100, "unit": "credits" }
+                    ]
+                },
+                {
+                    "name": "Grok API",
+                    "service": "Grok",
+                    "windows": [
+                        { "label": "Tokens", "remaining_fraction": 0.4, "total": 100000, "unit": "tokens" }
+                    ]
+                }
+            ]
+        }"#;
+        let plans = own(json, "custom.json", 500);
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].maker, "Antigravity");
+        assert_eq!(plans[0].windows[0].used, 71.0);
+        assert_eq!(plans[0].windows[0].used_raw, Some(142.0));
+        assert_eq!(plans[0].windows[0].limit_raw, Some(200.0));
+        assert_eq!(plans[0].windows[0].unit, "reqs");
+        assert_eq!(plans[0].windows[1].used, 75.0);
+        assert_eq!(plans[0].windows[1].used_raw, Some(75.0));
+        assert_eq!(plans[1].maker, "Grok");
+        assert!((plans[1].windows[0].used - 60.0).abs() < 0.01);
+        assert_eq!(plans[1].windows[0].limit_raw, Some(100000.0));
+        assert_eq!(plans[1].windows[0].unit, "tokens");
     }
 }

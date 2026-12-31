@@ -6,7 +6,7 @@ use smooth_core::color::Color;
 use smooth_core::Rect;
 
 /// Words in the name of a service, and its outlines: `x y x y;x y`.
-const MARKS: [(&str, &str); 9] = [
+const MARKS: [(&str, &str); 15] = [
     (
         "claude|anthropic",
         "47 160 94 133 95 131 94 130 11 126 5 125 0 118 1 114 5 111 95 118 96 116 93 114 44 81 24 67 20 62 18 52 25 45 36 46 93 89 94 88 94 87 79 60 58 25 55 11 63 1 67 0 77 1 81 5 \
@@ -70,7 +70,68 @@ const MARKS: [(&str, &str); 9] = [
         "168 18 168 38 149 37 135 38 120 41 112 44 97 50 89 55 54 79 38 88 18 96 0 99 0 141 19 145 36 152 53 161 79 180 95 190 103 193 119 199 126 200 141 202 166 202 166 222 239 \
          180 166 138 166 160 149 160 134 159 124 157 115 152 67 120 111 91 126 83 135 81 145 80 168 80 168 102 240 60",
     ),
+    (
+        "antigravity|agy",
+        "120 14 214 218 182 218 156 160 84 160 58 218 26 218;120 68 95 132 145 132;24 176 48 164 120 132 192 164 216 176 190 156 120 120 50 156",
+    ),
+    (
+        "grok|xai",
+        "186 24 222 24 142 132 218 216 180 216 122 150 62 216 24 216 102 128 32 34 68 34 122 104;196 58 206 76 212 98 212 124 204 148 192 168 174 186 154 198 130 204 106 204 82 198 62 186 44 168 32 148 26 124 26 98 34 74 48 54 66 40 88 30 112 24 136 24 158 30 178 40 168 52 150 44 132 40 114 40 94 44 76 54 60 66 48 82 42 100 42 120 46 138 56 156 70 170 88 180 108 186 128 186 148 180 166 170 180 156 190 138 194 120 194 100 188 80 178 64",
+    ),
+    (
+        "perplexity",
+        "120 8 134 74 194 38 156 96 226 102 166 134 216 180 150 164 148 232 120 174 92 232 90 164 24 180 74 134 14 102 84 96 46 38 106 74;120 74 92 120 120 166 148 120",
+    ),
+    (
+        "windsurf|codeium",
+        "28 62 118 28 212 62 192 98 118 70 48 98;28 124 118 90 212 124 192 160 118 132 48 160;44 186 118 158 196 186 118 218",
+    ),
+    (
+        "kimi|moonshot",
+        "154 24 124 32 98 52 80 80 74 114 78 148 94 178 120 200 154 212 124 216 90 210 60 194 38 168 24 136 22 100 32 66 54 40 84 22 120 16;184 56 192 78 214 86 192 94 184 116 176 94 154 86 176 78",
+    ),
+    (
+        "qwen|alibaba",
+        "120 16 212 68 212 172 120 224 28 172 28 68;120 58 64 90 64 150 120 182 176 150 176 90",
+    ),
 ];
+
+/// Refined brand accent color for known AI services.
+pub fn brand_color(maker: &str, dark: bool) -> Option<Color> {
+    let m = maker.to_lowercase();
+    let hex = if m.contains("claude") || m.contains("anthropic") {
+        0xD97757
+    } else if m.contains("codex") || m.contains("openai") || m.contains("chatgpt") {
+        if dark { 0x10A37F } else { 0x0D8A6B }
+    } else if m.contains("gemini") {
+        0x4E8DF5
+    } else if m.contains("antigravity") || m.contains("agy") {
+        0x7C6FF6
+    } else if m.contains("copilot") {
+        0x58A6FF
+    } else if m.contains("cursor") {
+        if dark { 0xA8B5FF } else { 0x4F46E5 }
+    } else if m.contains("deepseek") {
+        0x4D6BFE
+    } else if m.contains("mistral") {
+        0xF97316
+    } else if m.contains("openrouter") {
+        0x6366F1
+    } else if m.contains("perplexity") {
+        0x22B8CF
+    } else if m.contains("grok") || m.contains("xai") {
+        if dark { 0xE5E7EB } else { 0x1F2937 }
+    } else if m.contains("windsurf") || m.contains("codeium") {
+        0x09B6A2
+    } else if m.contains("kimi") || m.contains("moonshot") {
+        0x3B82F6
+    } else if m.contains("qwen") || m.contains("alibaba") {
+        0x615CED
+    } else {
+        return None;
+    };
+    Some(smooth_core::color::rgb(hex))
+}
 
 pub fn known(maker: &str) -> Option<&'static str> {
     let maker = maker.to_lowercase();
@@ -107,7 +168,9 @@ mod tests {
     }
     #[test]
     fn services_are_known_by_their_names() {
-        assert!(["Claude", "OpenAI API", "GitHub Copilot", "Mistral Vibe", "DeepSeek"].iter().all(|m| known(m).is_some()));
+        assert!(["Claude", "OpenAI API", "GitHub Copilot", "Mistral Vibe", "DeepSeek", "Antigravity", "Grok", "Perplexity", "Windsurf", "Kimi", "Qwen"]
+            .iter()
+            .all(|m| known(m).is_some() && brand_color(m, true).is_some()));
         assert!(known("Budget").is_none() && known("").is_none());
     }
 }

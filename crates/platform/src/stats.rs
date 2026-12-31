@@ -27,6 +27,8 @@ pub struct Disk {
     pub total: u64,
     /// How much of the time the drive it is on was at work, 0–1.
     pub busy: f32,
+    /// Drive temperature in Celsius if reported by the storage controller.
+    pub celsius: Option<f32>,
 }
 impl Disk {
     /// As Explorer calls it.
@@ -39,6 +41,8 @@ impl Disk {
 pub struct Stats {
     /// 0–1.
     pub cpu: f32,
+    /// CPU / ACPI thermal zone temperature in Celsius if available.
+    pub cpu_celsius: Option<f32>,
     /// Seconds since Windows was started.
     pub uptime: i64,
     pub mem_used: u64,
@@ -81,6 +85,7 @@ pub struct Sampler {
     top_at: Option<Instant>,
     cards: Cards,
     utility: Option<Utility>,
+    thermal: Option<Thermal>,
 }
 
 fn ft(t: FILETIME) -> u64 {
@@ -117,6 +122,27 @@ impl Utility {
     }
 }
 
+/// ACPI Thermal Zone Information counter set (Temperature in Kelvin, counter id 0).
+struct Thermal {
+    counters: Counters,
+}
+impl Thermal {
+    fn new() -> Option<Thermal> {
+        const THERMAL_ZONE: GUID = GUID::from_u128(0x521e2063_3c7e_4e45_8c52_4d76c84a70a5);
+        Some(Thermal { counters: Counters::open(THERMAL_ZONE, "*")? })
+    }
+    fn celsius(&mut self) -> Option<f32> {
+        let mut hottest: Option<f32> = None;
+        self.counters.read([0], |_, [kelvin]| {
+            let c = kelvin as f32 - 273.15;
+            if (10.0..=125.0).contains(&c) {
+                hottest = Some(hottest.map_or(c, |m| m.max(c)));
+            }
+        })?;
+        hottest
+    }
+}
+
 impl Sampler {
     pub fn sample(&mut self, ask: &Ask) -> Stats {
         let (idle, total) = cpu_times();
@@ -142,6 +168,22 @@ impl Sampler {
         } else {
             self.drives.clear();
         }
+        if ask.celsius && !list.is_empty() {
+            let mut seen = HashMap::new();
+            for d in &mut list {
+                let Some(n) = drive(d.letter) else { continue };
+                d.celsius = *seen.entry(n).or_insert_with(|| drive_celsius(n));
+            }
+        }
+        let cpu_celsius = if ask.celsius {
+            if self.thermal.is_none() {
+                self.thermal = Thermal::new();
+            }
+            self.thermal.as_mut().and_then(Thermal::celsius)
+        } else {
+            self.thermal = None;
+            None
+        };
         let gpus = if ask.gpu {
             self.cards.sample(ask.celsius, &ask.card)
         } else {
@@ -149,12 +191,13 @@ impl Sampler {
             vec![]
         };
         let uptime = unsafe { GetTickCount64() } as i64 / 1000;
-        Stats { cpu, uptime, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: list, down, up, adapter, gpus }
+        Stats { cpu, cpu_celsius, uptime, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: list, down, up, adapter, gpus }
     }
     /// Nobody looks any more: let go of what is held open.
     pub fn rest(&mut self) {
         self.cards.rest();
         self.utility = None;
+        self.thermal = None;
         self.clear_top();
     }
 
@@ -172,7 +215,10 @@ impl Sampler {
 
     /// Drop cached per-process timings so reopening the widget starts fresh.
     pub fn clear_top(&mut self) {
-        (self.per_process, self.answer) = Default::default();
+        self.per_process.clear();
+        self.per_process.shrink_to_fit();
+        self.answer.clear();
+        self.answer.shrink_to_fit();
         self.process_total = 0;
         self.top_at = None;
     }
@@ -212,7 +258,11 @@ impl Sampler {
             match unsafe { NtQuerySystemInformation(PROCESSES, self.answer.as_mut_ptr(), len as u32, &mut n) } {
                 STATUS_SUCCESS if n as usize <= len => {
                     let b = unsafe { std::slice::from_raw_parts(self.answer.as_ptr() as *const u8, n as usize) };
-                    return entries(b, b.as_ptr() as usize);
+                    let out = entries(b, b.as_ptr() as usize);
+                    if self.answer.capacity() > 131_072 && (n as usize) * 2 < self.answer.capacity() * 8 {
+                        self.answer.shrink_to((n as usize / 8 + 8192).max(16_384));
+                    }
+                    return out;
                 }
                 // Some more may have started until the next try.
                 STATUS_INFO_LENGTH_MISMATCH => self.answer.resize(n as usize / 8 + 8192, 0),
@@ -328,6 +378,45 @@ pub(crate) fn drive(letter: char) -> Option<u32> {
 fn drive_times(n: u32) -> Option<(i64, i64)> {
     ask::<DISK_PERFORMANCE>(&format!(r"\\.\PhysicalDrive{n}"), IOCTL_DISK_PERFORMANCE).map(|p| (p.IdleTime, p.QueryTime))
 }
+fn drive_celsius(n: u32) -> Option<f32> {
+    #[repr(C)]
+    struct Query {
+        property_id: u32,
+        query_type: u32,
+        additional: [u8; 4],
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct TempInfo {
+        index: u32,
+        temperature: i16,
+        over_threshold: i16,
+        under_threshold: i16,
+        over_critical: i8,
+        under_critical: i8,
+        reserved: [u8; 2],
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct TempDesc {
+        version: u32,
+        size: u32,
+        critical: i16,
+        warning: i16,
+        info_count: u16,
+        reserved0: [u8; 2],
+        reserved: [u32; 2],
+        info: [TempInfo; 1],
+    }
+    // PropertyId = StorageDeviceTemperatureProperty (11), QueryType = PropertyStandardQuery (0).
+    let q = Query { property_id: 11, query_type: 0, additional: [0; 4] };
+    let d: TempDesc = ask_with(&format!(r"\\.\PhysicalDrive{n}"), IOCTL_STORAGE_QUERY_PROPERTY, Some(&q))?;
+    if d.info_count == 0 {
+        return None;
+    }
+    let t = d.info[0].temperature as f32;
+    (1.0..=110.0).contains(&t).then_some(t)
+}
 
 /// What Windows calls a disk that stays where it is.
 pub(crate) const FIXED: u32 = 3;
@@ -351,7 +440,7 @@ pub(crate) fn disk(letter: char) -> Option<Disk> {
         GetDiskFreeSpaceExW(&root, Some(&mut free), Some(&mut total), None).ok()?;
         let mut b = [0u16; 64];
         let _ = GetVolumeInformationW(&root, Some(&mut b), None, None, None, None);
-        (total > 0).then(|| Disk { letter, label: crate::util::text(&b), free, total, busy: 0.0 })
+        (total > 0).then(|| Disk { letter, label: crate::util::text(&b), free, total, busy: 0.0, celsius: None })
     }
 }
 

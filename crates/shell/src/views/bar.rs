@@ -161,9 +161,9 @@ pub fn draw(ui: &mut Ui, i: Island) {
 }
 
 /// The meters, which need no new picture while what they say stays the same.
-pub fn meters(st: &State) -> [(u32, String); 5] {
+pub fn meters(st: &State) -> [(u32, String); 6] {
     use super::topic::*;
-    [(MEMORY, Island::Memory), (CPU, Island::Cpu), (GPU, Island::Gpu), (DISKS, Island::Disk), (TRAFFIC, Island::Network)].map(|(t, i)| (t, detail(st, i, 0)))
+    [(STATS, Island::System), (MEMORY, Island::Memory), (CPU, Island::Cpu), (GPU, Island::Gpu), (DISKS, Island::Disk), (TRAFFIC, Island::Network)].map(|(t, i)| (t, detail(st, i, 0)))
 }
 /// Those with a curve. It moves on even then.
 pub fn curves(st: &State) -> u32 {
@@ -188,6 +188,13 @@ fn gpu(st: &State) -> (Option<&Gpu>, GpuShows) {
     let g = st.stats.gpus.first();
     (g, if g.is_some_and(|g| g.celsius.is_none()) && st.cfg.bar.gpu == GpuShows::Temperature { GpuShows::Load } else { st.cfg.bar.gpu })
 }
+/// Highest available hardware temperature among CPU, primary GPU, and SSDs.
+pub fn system_temp(st: &State) -> Option<f32> {
+    let cpu = st.stats.cpu_celsius;
+    let gpu = st.stats.gpus.first().and_then(|g| g.celsius);
+    let disk = st.stats.disks.iter().filter_map(|d| d.celsius).reduce(f32::max);
+    [cpu, gpu, disk].into_iter().flatten().reduce(f32::max)
+}
 /// The downloaded file the pill tells about, in the list of what was copied.
 pub fn offered(st: &State) -> Option<u64> {
     let To::File(p) = &st.toast.as_ref()?.to else { return None };
@@ -198,6 +205,13 @@ pub fn offered(st: &State) -> Option<u64> {
 fn detail(st: &State, i: Island, monitor: isize) -> String {
     let s = &st.stats;
     match i {
+        Island::System => {
+            let mem = if s.mem_total > 0 { percent(part(s.mem_used, s.mem_total)) } else { "–".into() };
+            let gpu_pct = gpu(st).0.map_or_else(|| "–".into(), |g| percent(g.load));
+            let ssd = disk(st).map_or_else(|| "–".into(), |d| bytes(d.free));
+            let temp = system_temp(st).map(|t| format!(" · {}", temperature(st, t))).unwrap_or_default();
+            format!("CPU {} · GPU {} · RAM {} · SSD {}{}", percent(s.cpu), gpu_pct, mem, ssd, temp)
+        }
         Island::Memory if s.mem_total > 0 => percent(part(s.mem_used, s.mem_total)) + comma() + &bytes(s.mem_used),
         Island::Cpu => percent(s.cpu),
         Island::Gpu => match gpu(st) {
@@ -223,6 +237,16 @@ fn detail(st: &State, i: Island, monitor: isize) -> String {
                 })
                 .collect();
             all.join(comma())
+        }
+        Island::Devices => {
+            let list: Vec<_> = st
+                .net
+                .devices
+                .iter()
+                .filter(|d| d.connected)
+                .filter_map(|d| d.battery.map(|b| format!("{} {}", d.name, smooth_core::i18n::percent(b))))
+                .collect();
+            list.join(comma())
         }
         Island::ScreenTime => span(st.screen.total(Date::of(st.now))),
         Island::Pill if st.pill(monitor) == Pill::Idle => match &st.weather {
@@ -250,12 +274,14 @@ fn whole(st: &State, i: Island, monitor: isize) -> Option<(String, Act)> {
             Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(if st.cfg.pill.player { What::Player } else { What::Home })),
             _ => (tr("Home").to_string(), Act::Toggle(What::Home)),
         }),
+        Island::System => w("System"),
         Island::Memory => w("Memory"),
         Island::Cpu => w("Processor"),
         Island::Gpu => w("Graphics card"),
         Island::Disk => w("Disks"),
         Island::Network => w("Network"),
         Island::Ai => w("AI limits"),
+        Island::Devices => w("Bluetooth devices"),
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
@@ -757,6 +783,39 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
     };
     f.gap(before);
     match i {
+        Island::System => {
+            let s = &st.stats;
+            let mem_v = if s.mem_total > 0 { part(s.mem_used, s.mem_total) } else { 0.0 };
+            let g_load = gpu(st).0.map_or(0.0, |g| g.load);
+            let d = disk(st).unwrap_or_default();
+            let ssd_v = if d.total > 0 { 1.0 - part(d.free, d.total) } else { 0.0 };
+            if f.down {
+                for (v, glyph) in [(s.cpu, g::CPU), (g_load, CARD), (mem_v, g::MEMORY), (ssd_v, g::DISK)] {
+                    gauge(f, v, glyph);
+                    f.gap(3.0);
+                }
+                if let Some(t) = system_temp(st) {
+                    f.text(&temperature(st, t), 11.5, 600, c.dim);
+                }
+            } else {
+                let items = [(s.cpu, g::CPU, percent(s.cpu)), (g_load, CARD, percent(g_load)), (mem_v, g::MEMORY, percent(mem_v)), (ssd_v, g::DISK, percent(ssd_v))];
+                for (idx, (v, glyph, txt)) in items.iter().enumerate() {
+                    if idx > 0 {
+                        f.gap(8.0);
+                    }
+                    gauge(f, *v, *glyph);
+                    if form == Meters::Full {
+                        f.step(5.0);
+                        f.sized(txt, &percent(1.0), 12.5, 600, c.text);
+                    }
+                }
+                if let Some(t) = system_temp(st) {
+                    f.gap(8.0);
+                    let col = if t >= 82.0 { c.bad } else if t >= 70.0 { c.warn } else { c.dim };
+                    f.sized(&temperature(st, t), &temperature(st, 88.0), 12.0, 600, col);
+                }
+            }
+        }
         Island::Memory => filled(f, form, g::MEMORY, st.stats.mem_used, st.stats.mem_total),
         Island::Cpu => busy(f, form, g::CPU, Some(st.stats.cpu), &st.cpu),
         Island::Gpu => match gpu(st) {
@@ -864,11 +923,19 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     _ => f.gap(if quiet && ringed { 8.0 } else { 12.0 }),
                 }
                 let mark = if ringed { mark } else { 16.0 };
+                let brand = p.and_then(|p| super::marks::brand_color(&p.maker, st.pal.dark));
+                let urgent = windows.iter().any(|w| w.used > 80.0 || w.runs_out(utc(st)).is_some());
                 if ringed || marks {
                     f.add(if ringed { size } else { mark }, |ui, r| {
-                        limit_rings(ui, r, windows, (size - width) / 2.0, width, if quiet { c.dim } else { c.accent });
+                        let ring_col = if quiet { c.dim } else { brand.unwrap_or(c.accent) };
+                        limit_rings(ui, r, windows, (size - width) / 2.0, width, ring_col);
                         if let Some(p) = p.filter(|_| marks) {
-                            super::marks::draw(ui.p, &p.maker, r.center(mark, mark), c.text);
+                            let icon_col = if quiet && !urgent { c.text } else { brand.unwrap_or(c.text) };
+                            super::marks::draw(ui.p, &p.maker, r.center(mark, mark), icon_col);
+                        }
+                        if urgent {
+                            let worst = windows.iter().map(|w| w.used / 100.0).fold(0.82f32, f32::max);
+                            ui.p.circle(r.right() - 2.5, r.y + 2.5, 2.5, load_color(&c, worst));
                         }
                     });
                 }
@@ -893,6 +960,34 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             }
         }
         // The week is a line below the number.
+        Island::Devices => {
+            let list: Vec<_> = st.net.devices.iter().filter(|d| d.connected && d.battery.is_some()).take(3).collect();
+            if list.is_empty() {
+                if f.down {
+                    f.add(24.0, |ui, r| ui.p.icon(g::BLUETOOTH, r, 15.0, c.dim));
+                } else {
+                    f.icon(g::BLUETOOTH, 14.0, c.dim);
+                    f.gap(6.0);
+                    f.text(tr("Devices"), 12.5, 400, c.dim);
+                }
+            } else {
+                for (idx, d) in list.iter().enumerate() {
+                    let pct = d.battery.unwrap_or(0);
+                    let col = device_color(pct, &c);
+                    if idx > 0 {
+                        f.gap(if f.down { 4.0 } else { 8.0 });
+                    }
+                    f.add(22.0, |ui, r| {
+                        ui.p.ring(r.cx(), r.cy(), 10.0, 2.2, pct as f32 / 100.0, col, c.track);
+                        ui.p.icon(device_glyph(d.kind), r, 10.0, col);
+                    });
+                    if !f.down {
+                        f.step(4.0);
+                        f.sized(&smooth_core::i18n::percent(pct), &percent(1.0), 12.0, 600, if pct <= 20 { col } else { c.text });
+                    }
+                }
+            }
+        }
         Island::Github if f.down => {
             let (today, week) = week(st, day);
             f.gap(3.0);

@@ -48,6 +48,7 @@ pub fn claude_report(jsonl: &str, seen: i64) -> Report {
                 _ => 0,
             },
             worth: None,
+            ..Default::default()
         })
     };
     let limits = lines.iter().rev().find_map(|v| v.pointer("/usage_report/rate_limits"));

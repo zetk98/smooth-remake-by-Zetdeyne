@@ -399,6 +399,7 @@ pub enum Act {
     ColorPicker,
     Quit,
     RestartExplorer,
+    SystemTab(os::stats::By),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -690,6 +691,7 @@ pub struct State {
     /// Those to choose from, as they were when somebody last wanted to.
     pub adapters: Vec<os::stats::Adapter>,
     pub top: Vec<os::stats::Process>,
+    pub system_tab: os::stats::By,
 
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
@@ -904,6 +906,7 @@ impl State {
             traffic: Default::default(),
             adapters: vec![],
             top: vec![],
+            system_tab: os::stats::By::Cpu,
             notes: vec![],
             notes_denied: false,
             unfolded: None,
@@ -972,6 +975,33 @@ impl State {
             autostart: false,
             installed: false,
             settings_at: (0.0, 0.0),
+        }
+    }
+    /// Release stale entries from UI caches so long sessions stay lean in memory.
+    pub fn trim_caches(&mut self) {
+        {
+            let mut icons = self.icons.borrow_mut();
+            if icons.len() > 64 {
+                let keep_tasks: HashSet<&str> = self.tasks.iter().map(|t| t.id.as_str()).collect();
+                let keep_pins: HashSet<&str> = self.order.iter().chain(&self.taskbar_pins).map(String::as_str).collect();
+                let keep_tray: HashSet<String> = self.tray.iter().map(|t| format!("tray:{}", t.key)).collect();
+                icons.retain(|k, _| keep_tasks.contains(k.as_str()) || keep_pins.contains(k.as_str()) || keep_tray.contains(k));
+                icons.shrink_to_fit();
+            }
+        }
+        if self.names.len() > 256 {
+            self.names.clear();
+            self.names.shrink_to_fit();
+        }
+        if self.profiles.len() > 64 {
+            self.profiles.clear();
+            self.profiles.shrink_to_fit();
+        }
+        if !self.wins.is_empty() {
+            let live: HashSet<isize> = self.wins.iter().map(|w| w.hwnd).collect();
+            self.owner.retain(|h, _| live.contains(h));
+            self.badges.retain(|h, _| live.contains(h));
+            self.progress.retain(|h, _| live.contains(h));
         }
     }
     /// Whether things move, or are where they belong at once.

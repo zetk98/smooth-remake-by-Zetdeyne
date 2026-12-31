@@ -276,6 +276,13 @@ impl App {
                 }
                 self.later(Tick::Stats, 200);
             }
+            Act::SystemTab(by) => {
+                if self.st.system_tab != by {
+                    self.st.system_tab = by;
+                    self.after(Tick::Stats, 0);
+                    self.dirty |= topic::STATS | topic::VIEW;
+                }
+            }
             Act::Window(h) => {
                 self.close(false);
                 wins::activate(h);

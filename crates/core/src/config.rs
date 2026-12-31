@@ -215,6 +215,7 @@ pub enum Island {
     Status,
     Pill,
     Apps,
+    System,
     Memory,
     Cpu,
     Gpu,
@@ -225,6 +226,7 @@ pub enum Island {
     ScreenTime,
     Wallpaper,
     Tray,
+    Devices,
     Desktops,
     ShowDesktop,
 }
@@ -234,6 +236,7 @@ impl Island {
         Island::Status,
         Island::Pill,
         Island::Apps,
+        Island::System,
         Island::Memory,
         Island::Cpu,
         Island::Gpu,
@@ -244,12 +247,13 @@ impl Island {
         Island::ScreenTime,
         Island::Wallpaper,
         Island::Tray,
+        Island::Devices,
         Island::Desktops,
         Island::ShowDesktop,
     ];
     /// Those that measure the computer.
     pub fn meter(self) -> bool {
-        matches!(self, Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network)
+        matches!(self, Island::System | Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network)
     }
     /// The pill, the apps and the clock are the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
@@ -1902,5 +1906,14 @@ mod tests {
             assert_eq!(["0", "35.4", "-3", "1000.0", "nan", "\"dark\""].map(of), [0.0, 35.0, 0.0, 100.0, 100.0, 100.0]);
         }
         assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
+    }
+    #[test]
+    fn system_island_round_trips_and_is_a_meter() {
+        let c = Config::parse("[bar]\norder = ['system', 'devices', 'status', 'pill', 'apps']\n");
+        assert!(c.bar.order.contains(&Island::System));
+        assert!(c.bar.order.contains(&Island::Devices));
+        assert!(Island::System.meter());
+        assert!(!Island::System.fixed());
+        assert!(!Island::Devices.fixed());
     }
 }
